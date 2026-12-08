@@ -35,9 +35,13 @@ def load_font(kind, size):
             return ImageFont.truetype(found[0], size)
     return ImageFont.truetype(_FALLBACK, size)
 
-
 def ar(text):
+    from PIL import features
+    if features.check("raqm"):
+        return text
     return get_display(_RESHAPER.reshape(text))
+
+
 
 
 def wrap(text, font, max_w):
