@@ -1,0 +1,4 @@
+arabic-reshaper
+python-bidi
+Pillow
+numpy
