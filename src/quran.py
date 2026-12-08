@@ -1,5 +1,9 @@
 import argparse
 import math
+import os
+import subprocess
+import time
+import urllib.request
 
 from PIL import Image, ImageDraw, ImageFilter
 
@@ -62,6 +66,56 @@ def layout_words(draw, words, font, max_w, cy, colors, line_gap):
     return top + lh * len(lines)
 
 
+AUDIO_URL = "https://everyayah.com/data/Alafasy_128kbps/{s:03d}{n:03d}.mp3"
+LEAD = 0.6
+GAP = 1.0
+
+
+def download(url, path):
+    err = None
+    for _ in range(3):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as r, open(path, "wb") as f:
+                f.write(r.read())
+            return
+        except Exception as e:
+            err = e
+            time.sleep(2)
+    raise SystemExit("فشل تحميل الصوت: %s (%s)" % (url, err))
+
+
+def duration(path):
+    out = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path])
+    return float(out.decode().strip())
+
+
+def build_audio(surah_no, start, count, workdir="work"):
+    os.makedirs(workdir, exist_ok=True)
+    padded, info = [], []
+    for i in range(count):
+        mp3 = "%s/a%d.mp3" % (workdir, i)
+        download(AUDIO_URL.format(s=surah_no, n=start + i), mp3)
+        clip = duration(mp3)
+        lead = LEAD if i == 0 else 0.0
+        ms = int(lead * 1000)
+        filt = "adelay=%d|%d,apad=pad_dur=%s" % (ms, ms, GAP) if lead else "apad=pad_dur=%s" % GAP
+        wav = "%s/p%d.wav" % (workdir, i)
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", mp3, "-af", filt,
+                        "-ar", "44100", "-ac", "2", wav], check=True)
+        padded.append(wav)
+        info.append((clip, duration(wav), lead))
+    listfile = workdir + "/list.txt"
+    with open(listfile, "w") as f:
+        for w in padded:
+            f.write("file '%s'\n" % os.path.abspath(w))
+    out = workdir + "/audio.wav"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+                    "-i", listfile, "-c", "copy", out], check=True)
+    return out, info
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--surah", required=True)
@@ -69,6 +123,7 @@ def main():
     p.add_argument("--start", type=int, default=1)
     p.add_argument("--sec-per-word", type=float, default=0.9)
     p.add_argument("--reciter", default="مشاري راشد العفاسي")
+    p.add_argument("--surah-no", type=int, default=0, help="رقم السورة لتحميل صوت العفاسي")
     p.add_argument("--audio", default="")
     p.add_argument("--out", default="output/quran.mp4")
     a = p.parse_args()
@@ -90,15 +145,24 @@ def main():
     fd.text((W / 2, H - 200), ar(a.reciter), font=f_rec, fill=shade(GOLD, 0.7) + (255,), anchor="mm")
 
     vignette = make_vignette(0.55)
+    audio_path, info = (a.audio or None), None
+    if a.surah_no:
+        audio_path, info = build_audio(a.surah_no, a.start, len(ayahs))
+
     plan, t0 = [], 0.0
     for idx, text in enumerate(ayahs):
         words = text.split()
-        dur = len(words) * a.sec_per_word + 1.6
-        plan.append((t0, dur, words, a.start + idx))
+        if info:
+            clip, dur, lead = info[idx]
+            spw = clip / len(words)
+        else:
+            spw, lead = a.sec_per_word, 0.0
+            dur = len(words) * spw + 1.6
+        plan.append((t0, dur, words, a.start + idx, spw, lead))
         t0 += dur
     total = t0 + 0.5
 
-    writer = VideoWriter(a.out, a.audio or None)
+    writer = VideoWriter(a.out, audio_path)
     for _, t in frame_times(total):
         img = background(t).convert("RGBA")
         img.alpha_composite(fixed)
@@ -107,13 +171,14 @@ def main():
             if item[0] <= t < item[0] + item[1]:
                 cur = item
         if cur:
-            start, dur, words, num = cur
+            start, dur, words, num, spw, lead = cur
             local = t - start
+            rl = max(local - lead, 0.0)
             fade = min(ease_out(local / 0.5), clamp((dur - local) / 0.4))
-            n_rev = min(int(local / a.sec_per_word) + 1, len(words))
+            n_rev = min(int(rl / spw) + 1, len(words))
             cur_i = n_rev - 1
-            done = local >= len(words) * a.sec_per_word
-            wl = local - cur_i * a.sec_per_word
+            done = rl >= len(words) * spw
+            wl = rl - cur_i * spw
 
             size = 190
             big_font = load_font("quran", size)
